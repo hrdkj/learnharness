@@ -9,7 +9,7 @@ import { styleTags, Tag, tags as t } from "@lezer/highlight";
  * Colab's #282a2c), always dark regardless of the app theme. Token colours
  * were pixel-sampled from a Colab screenshot; where the sample differed from
  * Dark+ the sampled value is used, because it is what Colab renders.
- * The host's chat code blocks (components/colab-code.ts) mirror this palette.
+ * Used by notebook cells only.
  */
 export const COLAB = {
   background: "#282a2c",
