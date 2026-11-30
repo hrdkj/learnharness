@@ -26,7 +26,11 @@ export function zoomStep(zoom: number, direction: number): number {
   return direction < 0 ? ZOOM_STEPS.find(step => step > zoom + 1e-6) ?? ZOOM_STEPS.at(-1)!
     : ZOOM_STEPS.findLast(step => step < zoom - 1e-6) ?? ZOOM_STEPS[0];
 }
-/** Zoom to `zoom` (clamped to the step range), keeping the world point under
+/** A zoom within 2% of a step, snapped onto it; any other zoom unchanged. */
+export function snapZoom(zoom: number): number {
+  return ZOOM_STEPS.find(step => Math.abs(zoom / step - 1) < .02) ?? zoom;
+}
+/** Zoom to `target` (clamped to the step range), keeping the world point under
  * `cursor` (screen position relative to the unpanned viewOrigin) fixed. */
 export function zoomAt(pan: Offset, zoom: number, target: number, cursor: Offset): { pan: Offset; zoom: number } {
   const next = Math.min(ZOOM_STEPS.at(-1)!, Math.max(ZOOM_STEPS[0], target));

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { ZOOM_STEPS, exportBounds, zoomStep, exportRaster, inkBounds, referenceBounds, viewOrigin, zoomAt } from "../src/geometry.ts";
+import { ZOOM_STEPS, exportBounds, snapZoom, zoomStep, exportRaster, inkBounds, referenceBounds, viewOrigin, zoomAt } from "../src/geometry.ts";
 import type { Stroke } from "../src/strokes.ts";
 const pen = (x: number, y: number, pressure = .5): Stroke => ({ tool: "pen", points: [{ x, y, pressure }] });
 it("resize changes translation, never world scale; widening reveals both sides", () => {
@@ -75,4 +75,8 @@ it("zoomStep moves to the neighbouring level from any zoom; zoomAt keeps the cur
   camera = zoomAt(camera.pan, camera.zoom, 1, cursor);
   assert.ok(Math.abs(camera.pan.x + 300) < 1e-9 && Math.abs(camera.pan.y - 50) < 1e-9, "back to 100% returns to the exact view");
   assert.equal(zoomAt(camera.pan, camera.zoom, .1, cursor).zoom, ZOOM_STEPS[0]);
+});
+it("snapZoom lands a zoom within 2% of a step on it and leaves others alone", () => {
+  assert.equal(snapZoom(.997), 1); assert.equal(snapZoom(1.016), 1); assert.equal(snapZoom(1.23), 1.25); assert.equal(snapZoom(.495), .5);
+  assert.equal(snapZoom(1.05), 1.05); assert.equal(snapZoom(1.37), 1.37);
 });

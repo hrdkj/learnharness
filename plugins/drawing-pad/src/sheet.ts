@@ -3,7 +3,7 @@ import { captureBackground } from "./capture.ts";
 import { frame } from "./abort.ts";
 import { PEN, ERASER, HAND, UNDO } from "./icons.ts";
 import { referenceFor, mountReference } from "./reference.ts";
-import { referenceBounds, viewOrigin, zoomAt, zoomStep } from "./geometry.ts";
+import { referenceBounds, snapZoom, viewOrigin, zoomAt, zoomStep, type Offset } from "./geometry.ts";
 import { paintSegment, paintStroke, paintStrokes, strokeBounds, visibleStrokes, visibleUnderEraser, type Point, type Stroke } from "./strokes.ts";
 import type { PublishReason, SessionSheet, Sheets } from "./state.ts";
 import { appPalette } from "./theme.ts";
@@ -94,8 +94,9 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
     shownZoom = state.zoom; zoomLabel.textContent = `${Math.round(state.zoom * 100)}%`; zoomLabel.hidden = false;
     clearTimeout(zoomTimer); zoomTimer = setTimeout(() => { zoomLabel.hidden = true; }, 1000);
   };
-  // Undo and Clear can disable themselves; keep focus on the sheet so its shortcuts still work.
-  const refocus = (action: () => void) => () => { action(); viewport.focus({ preventScroll: true }); };
+  // Undo and Clear disable themselves once the sheet is empty, which drops their
+  // focus; move it to the sheet then so its shortcuts still work.
+  const refocus = (action: () => void) => () => { action(); if (!canUndo()) viewport.focus({ preventScroll: true }); };
   const undo = toolButton("Undo", refocus(undoHistory), UNDO);
   const clear = toolButton("Clear", refocus(() => { if (pointerId === undefined && state.draft) commitHistory([]); }));
   // Last props sent per button; a handle is updated only when a value differs.
@@ -311,16 +312,23 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
   canvas.addEventListener("pointermove", move, { signal });
   for (const name of ["pointerup", "pointercancel", "lostpointercapture"] as const) canvas.addEventListener(name, finish, { signal });
   canvas.addEventListener("contextmenu", event => event.preventDefault(), { signal });
+  const zoomTo = (target: number, cursor: Offset) => {
+    const next = zoomAt(state.pan, state.zoom, target, cursor);
+    if (next.zoom !== state.zoom) sheets.setCamera(state, next.pan, next.zoom);
+  };
+  let snapTimer: ReturnType<typeof setTimeout> | undefined;
   viewport.addEventListener("wheel", event => {
     event.preventDefault();
     // Ctrl+wheel, which is also how a trackpad pinch arrives, zooms around the cursor.
     if (!event.ctrlKey || pointerId !== undefined || preparing || failure || !state.draft) return;
-    // A mouse notch (|deltaY| >= 50) moves one step; a pinch's small deltas zoom smoothly.
-    const target = Math.abs(event.deltaY) >= 50 ? zoomStep(state.zoom, event.deltaY) : state.zoom * Math.exp(-event.deltaY / 100);
     const rect = canvas.getBoundingClientRect(), base = viewOrigin(rect.width, rect.height, { x: 0, y: 0 }, state.draft.height);
-    const next = zoomAt(state.pan, state.zoom, target,
-      { x: event.clientX - rect.left - base.x, y: event.clientY - rect.top - base.y });
-    if (next.zoom !== state.zoom) sheets.setCamera(state, next.pan, next.zoom);
+    const cursor = { x: event.clientX - rect.left - base.x, y: event.clientY - rect.top - base.y };
+    clearTimeout(snapTimer);
+    // A mouse notch (|deltaY| >= 50) moves one step.
+    if (Math.abs(event.deltaY) >= 50) { zoomTo(zoomStep(state.zoom, event.deltaY), cursor); return; }
+    // A pinch's small deltas zoom smoothly; when it pauses, a zoom just off a step lands on it.
+    zoomTo(state.zoom * Math.exp(-event.deltaY / 100), cursor);
+    snapTimer = setTimeout(() => { if (editable()) zoomTo(snapZoom(state.zoom), cursor); }, 150);
   }, { signal, passive: false });
   const changed = (reason: PublishReason) => {
     if (disposed) return;
@@ -334,7 +342,7 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
   const resize = new ResizeObserver(render); resize.observe(viewport);
   const dispose = () => {
     if (disposed) return;
-    disposed = true; flush(); pointerId = undefined; cancelInk(); clearTimeout(zoomTimer);
+    disposed = true; flush(); pointerId = undefined; cancelInk(); clearTimeout(zoomTimer); clearTimeout(snapTimer);
     unsubscribe(); resize.disconnect(); referenceMount?.dispose();
     for (const button of buttons) button.dispose();
     signal.removeEventListener("abort", dispose); root.remove();
