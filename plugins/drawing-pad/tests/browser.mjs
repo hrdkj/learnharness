@@ -131,7 +131,7 @@ try {
       options: [{ value: "b", label: "$9$" }, { value: "a", label: "$6$" }], occurrence: { messageId: "mq", contentIndex: 0, toolCallId: "q", toolName: "quiz" } },
     draft: { text: "NEVER CAPTURE LEARNER DRAFT", values: ["a"], thinking: "private thinking" } };
   assert.deepEqual((await call("actions")).map(action => [action.id, action.shortcut?.defaultBinding]),
-    [["draw", "mod+shift+d"], ["undo", "mod+z"], ["toggle-pen-eraser", "mod+shift+e"], ["hand", "mod+shift+h"], ["reset-view", "mod+0"]]);
+    [["draw", "mod+shift+d"], ["undo", "mod+z"], ["toggle-pen-eraser", "mod+shift+e"], ["hand", "mod+shift+h"]]);
   assert.deepEqual(await run(() => window.fixture.placement.sessions), ["teaching", "practice"]); assert.equal(await label(), "Draw");
   assert.equal(await run(() => window.fixture.saved().imageScale), 50);
   await setScale(100);
@@ -607,12 +607,22 @@ try {
   await zoomBy(-100, 10); assert.ok(await alphaAt(zx, zy) > 0); assert.ok(await alphaAt(zx + 160, zy) > 0);
   assert.equal(await alphaAt(zx + 40, zy), 0);
   await close(); await open(); near(await refPosition(), zoomedAround(2));
-  await button("Hand"); await panBy(150, -60); await button("Pen"); await chord("0"); await page.evaluate(() => new Promise(requestAnimationFrame));
-  assert.deepEqual(await refPosition(), unzoomed);
+  await zoomBy(100, 5); near(await refPosition(), unzoomed);
   assert.equal(await run(() => document.querySelector(".drawing-pad-zoom").textContent), "100%");
   await page.waitForFunction(() => document.querySelector(".drawing-pad-zoom").hidden, { timeout: 3000 });
-  await call("navigate", "zoom-reset", "teaching", question); await open(); assert.deepEqual(await refPosition(), unzoomed);
-  group("pointer input maps through zoom; zoom survives close/remount; Mod+0 resets pan and zoom; zoom label shows then hides; new sheet resets");
+  await zoomBy(-100); await call("navigate", "zoom-reset", "teaching", question); await open(); assert.deepEqual(await refPosition(), unzoomed);
+  group("pointer input maps through zoom; zoom survives close/remount; zoom label shows then hides; new sheet resets");
+
+  await call("navigate", "zoom-gestures", "teaching", question); await open();
+  const zoomLabelHidden = () => run(() => document.querySelector(".drawing-pad-zoom").hidden);
+  await zoomBy(-1); const pinched = await refPosition(); await page.mouse.down();
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.deepEqual(await refPosition(), pinched, "a stroke begun before a pinch settles keeps its view"); await page.mouse.up();
+  await call("navigate", "zoom-label", "teaching", question); await open(); const blank = await refPosition();
+  await zoomBy(-100); await page.waitForFunction(() => document.querySelector(".drawing-pad-zoom").hidden, { timeout: 3000 });
+  await close(); await open(); assert.deepEqual(await refPosition(), blank, "reopening an untouched sheet starts a new one at 100%");
+  await button("Hand"); await panBy(40, 0); assert.equal(await zoomLabelHidden(), true, "a pan shows no zoom label");
+  group("a pinch never snaps under an active stroke; only a zoom change shows the label, not a pan after a new sheet reset zoom");
 
   await page.setViewport({ width: 1200, height: 800, deviceScaleFactor: 2 });
   await call("navigate", "retina-world", "teaching", question); await open();

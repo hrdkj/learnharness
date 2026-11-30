@@ -17,7 +17,6 @@ export interface MountedSheet {
   undo(): void;
   togglePenEraser(): void;
   selectHand(): void;
-  resetView(): void;
 }
 /** Longest zero-pressure run, with the tip still down, that continues a pen stroke. */
 const PEN_DROPOUT_MS = 200;
@@ -87,11 +86,9 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
   const undoHistory = () => { if (canUndo()) commitHistory(state.draft!.strokes.slice(0, -1)); };
   const togglePenEraser = () => { if (editable()) sheets.setTool(state, state.tool === "pen" ? "eraser" : "pen"); };
   const selectHand = () => { if (editable()) sheets.setTool(state, "hand"); };
-  const resetView = () => { if (editable()) sheets.setCamera(state, { x: 0, y: 0 }, 1); };
-  let shownZoom = state.zoom, zoomTimer: ReturnType<typeof setTimeout> | undefined;
+  let zoomTimer: ReturnType<typeof setTimeout> | undefined;
   const showZoom = () => {
-    if (state.zoom === shownZoom) return;
-    shownZoom = state.zoom; zoomLabel.textContent = `${Math.round(state.zoom * 100)}%`; zoomLabel.hidden = false;
+    zoomLabel.textContent = `${Math.round(state.zoom * 100)}%`; zoomLabel.hidden = false;
     clearTimeout(zoomTimer); zoomTimer = setTimeout(() => { zoomLabel.hidden = true; }, 1000);
   };
   // Undo and Clear disable themselves once the sheet is empty, which drops their
@@ -314,7 +311,7 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
   canvas.addEventListener("contextmenu", event => event.preventDefault(), { signal });
   const zoomTo = (target: number, cursor: Offset) => {
     const next = zoomAt(state.pan, state.zoom, target, cursor);
-    if (next.zoom !== state.zoom) sheets.setCamera(state, next.pan, next.zoom);
+    if (next.zoom !== state.zoom) { sheets.setCamera(state, next.pan, next.zoom); showZoom(); }
   };
   let snapTimer: ReturnType<typeof setTimeout> | undefined;
   viewport.addEventListener("wheel", event => {
@@ -334,7 +331,7 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
     if (disposed) return;
     if (reason === "tool") { applyScheduledInk(); renderChrome(); syncInk(); }
     // Reference image and ink move together, in the same frame.
-    else if (reason === "camera") { geometry = undefined; scheduleInk(); showZoom(); }
+    else if (reason === "camera") { geometry = undefined; scheduleInk(); }
     else if (reason === "ink") { applyScheduledInk(); renderChrome(); syncInk(); }
     else render();
   };
@@ -379,5 +376,5 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
       }
     } finally { referenceMount?.dispose(); reference?.remove(); }
   })();
-  return { flush, dispose, canUseEditingShortcuts, canUndo, undo: undoHistory, togglePenEraser, selectHand, resetView };
+  return { flush, dispose, canUseEditingShortcuts, canUndo, undo: undoHistory, togglePenEraser, selectHand };
 }
