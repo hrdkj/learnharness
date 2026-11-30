@@ -118,6 +118,12 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
     disabled: context => !editingPad(context),
     run(context) { editingPad(context)?.selectHand(); },
   };
+  const resetViewAction: PluginAction = {
+    id: "reset-view", name: "Reset drawing view",
+    shortcut: { scope: { sessions: ["teaching", "practice"] }, defaultBinding: "mod+0" },
+    disabled: context => !editingPad(context),
+    run(context) { editingPad(context)?.resetView(); },
+  };
   const rows = (value: Settings): PluginSettingsSchema["rows"] => [...([
     { key: "darkInkColor", label: "Dark mode ink color" },
     { key: "lightInkColor", label: "Light mode ink color" },
@@ -212,6 +218,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
     cleanups.push(ctx.registerAction(undoAction));
     cleanups.push(ctx.registerAction(toggleToolsAction));
     cleanups.push(ctx.registerAction(handAction));
+    cleanups.push(ctx.registerAction(resetViewAction));
     cleanups.push(ctx.placeAction({ id: "session-draw", actionId: "draw", location: "top-bar", sessions: ["teaching", "practice"] }));
     cleanups.push(ctx.registerSubmissionInterceptor({
       id: "drawing", priority: 0,

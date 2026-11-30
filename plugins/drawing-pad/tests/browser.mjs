@@ -131,7 +131,7 @@ try {
       options: [{ value: "b", label: "$9$" }, { value: "a", label: "$6$" }], occurrence: { messageId: "mq", contentIndex: 0, toolCallId: "q", toolName: "quiz" } },
     draft: { text: "NEVER CAPTURE LEARNER DRAFT", values: ["a"], thinking: "private thinking" } };
   assert.deepEqual((await call("actions")).map(action => [action.id, action.shortcut?.defaultBinding]),
-    [["draw", "mod+shift+d"], ["undo", "mod+z"], ["toggle-pen-eraser", "mod+shift+e"], ["hand", "mod+shift+h"]]);
+    [["draw", "mod+shift+d"], ["undo", "mod+z"], ["toggle-pen-eraser", "mod+shift+e"], ["hand", "mod+shift+h"], ["reset-view", "mod+0"]]);
   assert.deepEqual(await run(() => window.fixture.placement.sessions), ["teaching", "practice"]); assert.equal(await label(), "Draw");
   assert.equal(await run(() => window.fixture.saved().imageScale), 50);
   await setScale(100);
@@ -558,6 +558,53 @@ try {
   assert.equal(images(await call("submit", { accept: false }))[0].data, dotImage);
   await call("ack"); assert.equal(await ink(), 0); assert.equal(await label(), "Draw");
   group("blank sheets export only ink bounds; panning cannot invalidate a pending teaching acceptance");
+
+  await call("navigate", "zoom", "teaching", question); await open(); await stroke();
+  const zoomImage = images(await call("submit", { accept: false }))[0].data, zoomInk = await ink(), unzoomed = await refPosition();
+  const zoomBox = await (await page.$(".drawing-pad-ink")).boundingBox();
+  const zx = zoomBox.x + zoomBox.width / 2, zy = zoomBox.y + zoomBox.height / 2;
+  const zoomBy = async (deltaY, times = 1, ctrl = true) => {
+    await page.mouse.move(zx, zy); if (ctrl) await page.keyboard.down("Control");
+    for (let i = 0; i < times; i++) await page.mouse.wheel({ deltaY });
+    if (ctrl) await page.keyboard.up("Control");
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+  };
+  const zoomedAround = zoom => [zx - (zx - unzoomed[0]) * zoom, zy - (zy - unzoomed[1]) * zoom, unzoomed[2] * zoom, unzoomed[3] * zoom];
+  const near = (actual, expected) => actual.every((value, i) => Math.abs(value - expected[i]) < .05) || assert.deepEqual(actual, expected);
+  await zoomBy(-100); near(await refPosition(), zoomedAround(1.1));
+  await zoomBy(-10); near(await refPosition(), zoomedAround(1.1 * Math.exp(.1)));
+  await zoomBy(10); near(await refPosition(), zoomedAround(1.1));
+  await zoomBy(-100); near(await refPosition(), zoomedAround(1.25));
+  await zoomBy(-100, 8); near(await refPosition(), zoomedAround(2)); assert.ok(await ink() > zoomInk);
+  assert.equal(images(await call("submit", { accept: false }))[0].data, zoomImage);
+  await zoomBy(100, 5); assert.deepEqual(await refPosition(), unzoomed);
+  await zoomBy(100, 9); near(await refPosition(), zoomedAround(.5));
+  await zoomBy(-100, 1, false); near(await refPosition(), zoomedAround(.5));
+  assert.equal(images(await call("submit", { accept: false }))[0].data, zoomImage);
+  group("Ctrl+wheel steps 50%-200% around the cursor, back to exactly 100%; pinch deltas zoom smoothly; plain wheel does not zoom; export ignores zoom");
+  const alphaAt = (x, y) => page.evaluate((x, y) => {
+    const canvas = document.querySelector(".drawing-pad-ink"), r = canvas.getBoundingClientRect();
+    return canvas.getContext("2d").getImageData(Math.round(x - r.x), Math.round(y - r.y), 1, 1).data[3];
+  }, x, y);
+  await page.mouse.click(zx, zy); await page.mouse.click(zx + 40, zy);
+  await zoomBy(-100, 10); assert.ok(await alphaAt(zx, zy) > 0); assert.ok(await alphaAt(zx + 160, zy) > 0);
+  assert.equal(await alphaAt(zx + 40, zy), 0);
+  await close(); await open(); near(await refPosition(), zoomedAround(2));
+  await button("Hand"); await panBy(150, -60); await button("Pen"); await chord("0"); await page.evaluate(() => new Promise(requestAnimationFrame));
+  assert.deepEqual(await refPosition(), unzoomed);
+  assert.equal(await run(() => document.querySelector(".drawing-pad-zoom").textContent), "100%");
+  await page.waitForFunction(() => document.querySelector(".drawing-pad-zoom").hidden, { timeout: 3000 });
+  const clickTool = async label => {
+    const handle = await page.evaluateHandle(label => [...document.querySelectorAll(".drawing-pad-tools button")]
+      .find(button => (button.getAttribute("aria-label") ?? button.textContent) === label), label);
+    await handle.asElement().click();
+  };
+  await stroke(); await clickTool("Clear"); await chord("0"); await page.evaluate(() => new Promise(requestAnimationFrame));
+  assert.equal(await run(() => document.activeElement?.className), "drawing-pad-viewport");
+  await zoomBy(-100); await button("Pen"); await stroke(); await clickTool("Undo"); await chord("0"); await page.evaluate(() => new Promise(requestAnimationFrame));
+  assert.deepEqual(await refPosition(), unzoomed, "shortcuts still work after Undo/Clear disable themselves");
+  await call("navigate", "zoom-reset", "teaching", question); await open(); assert.deepEqual(await refPosition(), unzoomed);
+  group("pointer input maps through zoom; zoom survives close/remount; Mod+0 resets pan and zoom; zoom label shows then hides; new sheet resets");
 
   await page.setViewport({ width: 1200, height: 800, deviceScaleFactor: 2 });
   await call("navigate", "retina-world", "teaching", question); await open();
