@@ -271,6 +271,21 @@ try {
     canvas.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerId, pointerType: "pen", pressure: .8, buttons: 1, button: 5, clientX: r.x + r.width * .7, clientY: r.y + r.height * .3 }));
   });
   assert.ok(await ink() > 0, "releasing the held eraser returns to Pen despite button=5");
+  await run(() => {
+    const canvas = document.querySelector(".drawing-pad-ink"), r = canvas.getBoundingClientRect(), pointerId = window.fixture.lastPenId;
+    canvas.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerId, pointerType: "pen", pressure: .8, buttons: 3, button: -1, clientX: r.x + r.width * .7, clientY: r.y + r.height * .3 }));
+  });
+  await run(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
+  assert.equal(await ink(), 0, "held pen barrel button (buttons & 2) erases like the eraser bit");
+  await run(() => {
+    const canvas = document.querySelector(".drawing-pad-ink"), r = canvas.getBoundingClientRect(), pointerId = window.fixture.lastPenId;
+    canvas.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerId, pointerType: "pen", pressure: .8, buttons: 1, button: -1, clientX: r.x + r.width * .4, clientY: r.y + r.height * .725 }));
+  });
+  await run(() => {
+    const canvas = document.querySelector(".drawing-pad-ink"), r = canvas.getBoundingClientRect(), pointerId = window.fixture.lastPenId;
+    canvas.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerId, pointerType: "pen", pressure: .8, buttons: 1, button: -1, clientX: r.x + r.width * .7, clientY: r.y + r.height * .3 }));
+  });
+  assert.ok(await ink() > 0, "releasing the barrel button returns to Pen");
   const beforeHover = await ink();
   await run(() => {
     const canvas = document.querySelector(".drawing-pad-ink"), r = canvas.getBoundingClientRect(), pointerId = window.fixture.lastPenId;
@@ -278,8 +293,24 @@ try {
   });
   assert.equal(await ink(), beforeHover, "hover never joins distant pen points");
   await stylus.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: penBox.x + penBox.width * .9, y: penBox.y + penBox.height * .3, button: "left", pointerType: "pen", force: 0 });
-  await stylus.detach(); await button("Undo"); assert.equal(await ink(), 0); await button("Undo"); assert.equal(await ink(), originalPen);
+  await stylus.detach(); await button("Undo"); assert.equal(await ink(), 0); await button("Undo"); assert.ok(await ink() > 0, "Undo restores ink the barrel button erased");
+  await button("Undo"); assert.equal(await ink(), 0); await button("Undo"); assert.equal(await ink(), originalPen);
   group("zero-pressure hover and held/released stylus eraser preserve complete-stroke Undo");
+
+  await button("Clear");
+  await run(() => document.querySelector(".drawing-pad-ink").addEventListener("pointerdown", event => { window.fixture.lastPenId = event.pointerId; }, { once: true }));
+  const dropout = await page.createCDPSession(), dropoutBox = await (await page.$(".drawing-pad-ink")).boundingBox();
+  await dropout.send("Input.dispatchMouseEvent", { type: "mousePressed", x: dropoutBox.x + dropoutBox.width * .2, y: dropoutBox.y + dropoutBox.height * .5, button: "left", buttons: 1, pointerType: "pen", force: .8 });
+  await run(() => {
+    const canvas = document.querySelector(".drawing-pad-ink"), r = canvas.getBoundingClientRect(), pointerId = window.fixture.lastPenId;
+    const move = (x, pressure) => canvas.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerId, pointerType: "pen", pressure, buttons: 1, clientX: r.x + r.width * x, clientY: r.y + r.height * .5 }));
+    move(.3, .8); move(.35, 0); move(.4, 0); move(.5, .8); move(.6, .8);
+  });
+  await dropout.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: dropoutBox.x + dropoutBox.width * .6, y: dropoutBox.y + dropoutBox.height * .5, button: "left", pointerType: "pen", force: 0 });
+  await dropout.detach();
+  const bridged = await ink(); assert.ok(bridged > 0);
+  await button("Undo"); assert.equal(await ink(), 0, "a brief zero-pressure dropout with the tip down stays one stroke");
+  group("brief zero-pressure dropouts while the pen tip is down do not break the stroke");
 
   await call("setHistory", "practice", pose("p1"));
   const problem = { type: "thinking", expanded: true, problem: { statement: "Compute $\\frac{1}{2}+\\frac{1}{2}$.", occurrence: occurrence("p1") }, draft: { thinking: "" } };
@@ -571,6 +602,56 @@ try {
   await chord("e", true); assert.equal(await selectedTool(), "Eraser"); await button("Pen");
   group("Undo/Clear keep focus while enabled and hand it to the sheet once they disable themselves, so shortcuts keep working");
 
+  await call("navigate", "zoom", "teaching", question); await open(); await stroke();
+  const zoomImage = images(await call("submit", { accept: false }))[0].data, zoomInk = await ink(), unzoomed = await refPosition();
+  const zoomBox = await (await page.$(".drawing-pad-ink")).boundingBox();
+  const zx = zoomBox.x + zoomBox.width / 2, zy = zoomBox.y + zoomBox.height / 2;
+  const zoomBy = async (deltaY, times = 1, ctrl = true) => {
+    await page.mouse.move(zx, zy); if (ctrl) await page.keyboard.down("Control");
+    for (let i = 0; i < times; i++) await page.mouse.wheel({ deltaY });
+    if (ctrl) await page.keyboard.up("Control");
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+  };
+  const zoomedAround = zoom => [zx - (zx - unzoomed[0]) * zoom, zy - (zy - unzoomed[1]) * zoom, unzoomed[2] * zoom, unzoomed[3] * zoom];
+  const near = (actual, expected) => assert.ok(actual.every((value, i) => Math.abs(value - expected[i]) < .05), `${actual} is not within .05px of ${expected}`);
+  await zoomBy(-100); near(await refPosition(), zoomedAround(1.1));
+  await zoomBy(-10); near(await refPosition(), zoomedAround(1.1 * Math.exp(.1)));
+  await zoomBy(10); near(await refPosition(), zoomedAround(1.1));
+  await zoomBy(-100); near(await refPosition(), zoomedAround(1.25));
+  await zoomBy(-100, 8); near(await refPosition(), zoomedAround(2)); assert.ok(await ink() > zoomInk);
+  assert.equal(images(await call("submit", { accept: false }))[0].data, zoomImage);
+  await zoomBy(100, 5); assert.deepEqual(await refPosition(), unzoomed);
+  await zoomBy(-1); near(await refPosition(), zoomedAround(Math.exp(.01)));
+  await new Promise(resolve => setTimeout(resolve, 300)); assert.deepEqual(await refPosition(), unzoomed, "a paused pinch just off 100% lands on it");
+  await zoomBy(100, 9); near(await refPosition(), zoomedAround(.5));
+  await zoomBy(-100, 1, false); near(await refPosition(), zoomedAround(.5));
+  assert.equal(images(await call("submit", { accept: false }))[0].data, zoomImage);
+  group("Ctrl+wheel steps 50%-200% around the cursor, back to exactly 100%; pinch deltas zoom smoothly and settle onto a nearby step; plain wheel does not zoom; export ignores zoom");
+  const alphaAt = (x, y) => page.evaluate((x, y) => {
+    const canvas = document.querySelector(".drawing-pad-ink"), r = canvas.getBoundingClientRect();
+    return canvas.getContext("2d").getImageData(Math.round(x - r.x), Math.round(y - r.y), 1, 1).data[3];
+  }, x, y);
+  await page.mouse.click(zx, zy); await page.mouse.click(zx + 40, zy);
+  await zoomBy(-100, 10); assert.ok(await alphaAt(zx, zy) > 0); assert.ok(await alphaAt(zx + 160, zy) > 0);
+  assert.equal(await alphaAt(zx + 40, zy), 0);
+  await close(); await open(); near(await refPosition(), zoomedAround(2));
+  await zoomBy(100, 5); near(await refPosition(), unzoomed);
+  assert.equal(await run(() => document.querySelector(".drawing-pad-zoom").textContent), "100%");
+  await page.waitForFunction(() => document.querySelector(".drawing-pad-zoom").hidden, { timeout: 3000 });
+  await zoomBy(-100); await call("navigate", "zoom-reset", "teaching", question); await open(); assert.deepEqual(await refPosition(), unzoomed);
+  group("pointer input maps through zoom; zoom survives close/remount; zoom label shows then hides; new sheet resets");
+
+  await call("navigate", "zoom-gestures", "teaching", question); await open();
+  const zoomLabelHidden = () => run(() => document.querySelector(".drawing-pad-zoom").hidden);
+  await zoomBy(-1); const pinched = await refPosition(); await page.mouse.down();
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.deepEqual(await refPosition(), pinched, "a stroke begun before a pinch settles keeps its view"); await page.mouse.up();
+  await call("navigate", "zoom-label", "teaching", question); await open(); const blank = await refPosition();
+  await zoomBy(-100); await page.waitForFunction(() => document.querySelector(".drawing-pad-zoom").hidden, { timeout: 3000 });
+  await close(); await open(); assert.deepEqual(await refPosition(), blank, "reopening an untouched sheet starts a new one at 100%");
+  await button("Hand"); await panBy(40, 0); assert.equal(await zoomLabelHidden(), true, "a pan shows no zoom label");
+  group("a pinch never snaps under an active stroke; only a zoom change shows the label, not a pan after a new sheet reset zoom");
+
   await page.setViewport({ width: 1200, height: 800, deviceScaleFactor: 2 });
   await call("navigate", "retina-world", "teaching", question); await open();
   assert.deepEqual(await run(() => { const c = document.querySelector(".drawing-pad-ink"), r = c.getBoundingClientRect(), b = document.querySelector(".drawing-pad-background"); return [c.width / r.width, c.height / r.height, b.naturalWidth / b.getBoundingClientRect().width]; }), [2, 2, 2]);
@@ -740,6 +821,8 @@ try {
   await chord("h", true); assert.equal(await run(() => window.fixture.keyEvents.filter(event => event.binding === "mod+shift+h").at(-1).invoked), false);
   group("editing shortcuts fail closed during gestures, with a closed pad, and behind modal/popup/foreign surfaces");
 
+  // Font data is cached per window: start each font-failure group from a cold cache.
+  await page.reload({ waitUntil: "networkidle0" }); await page.waitForFunction(() => window.fixtureReady);
   await call("navigate", "font-response-failure", "teaching", question); await run(() => { window.fixture.fontFetchMode = "html"; });
   await page.click("#draw"); await page.waitForFunction(() => document.querySelector('.drawing-pad-status[role="alert"]'));
   assert.match(await run(() => document.querySelector(".drawing-pad-status").textContent), /Could not load a reference font/);
@@ -748,12 +831,40 @@ try {
   assert.deepEqual(await pageStyles(), stylesBefore);
   group("HTML font responses fail closed instead of being inserted as live CSS or silently skipping fonts");
 
+  await page.reload({ waitUntil: "networkidle0" }); await page.waitForFunction(() => window.fixtureReady);
   await call("navigate", "font-fetch-cancel", "teaching", question); await run(() => { window.fixture.fontFetchMode = "hold"; });
   await page.click("#draw"); await page.waitForFunction(() => window.fixture.pendingFontFetches > 0); await close();
   assert.equal(await run(() => window.fixture.pendingFontFetches), 0); assert.ok(await run(() => window.fixture.abortedFontFetches) > 0);
   await run(() => { window.fixture.fontFetchMode = "normal"; }); await open();
   assert.deepEqual(await pageStyles(), stylesBefore);
   group("closing during font embedding aborts font fetches and reopening recovers without stylesheet mutation");
+
+  // Font data and assembled font CSS are cached per window; a fresh page starts cold.
+  const fontRequests = () => requests.filter(url => /\.(?:ttf|woff2?)$/.test(new URL(url).pathname)).length;
+  await page.reload({ waitUntil: "networkidle0" }); await page.waitForFunction(() => window.fixtureReady);
+  await run(() => {
+    window.fixture.fontFetchMode = "hold"; window.fixture.abortedFontFetches = 0; window.fixture.heldProbe = new AbortController();
+    window.fixture.heldResult = window.fixture.fontCssProbe(window.fixture.heldProbe.signal).then(() => "embedded", error => String(error));
+  });
+  await page.waitForFunction(() => window.fixture.pendingFontFetches > 0); await run(() => window.fixture.heldProbe.abort());
+  assert.match(await run(() => window.fixture.heldResult), /abort/i);
+  assert.equal(await run(() => window.fixture.pendingFontFetches), 0, "the last waiting capture leaving aborts the shared request");
+  assert.ok(await run(() => window.fixture.abortedFontFetches) > 0);
+  await run(() => { window.fixture.fontFetchMode = "normal"; });
+  const coldFonts = await call("fontCssProbe");
+  assert.match(coldFonts, /data:font\/ttf;base64,/, "a capture after an aborted one still embeds fonts");
+  assert.equal(await call("fontCssProbe"), coldFonts, "cached font CSS is byte-identical to the cold result");
+  await page.reload({ waitUntil: "networkidle0" }); await page.waitForFunction(() => window.fixtureReady);
+  await run(() => { window.fixture.fontFetchMode = "html"; });
+  assert.match(await run(() => window.fixture.fontCssProbe().then(() => "embedded", error => String(error))), /Could not load a reference font/);
+  await run(() => { window.fixture.fontFetchMode = "normal"; });
+  assert.match(await call("fontCssProbe"), /data:font\/ttf;base64,/, "a failed font request is retried by the next capture");
+  await call("navigate", "font-cache-first", "teaching", question); await open(); await close();
+  const fontsBeforeSecondOpen = fontRequests();
+  await call("navigate", "font-cache-second", "teaching", { ...question, question: { ...question.question, question: "Find $y^2$ when $y=4$." } }); await open();
+  assert.equal(fontRequests(), fontsBeforeSecondOpen, "a second open on a new question requests no fonts");
+  await close();
+  group("font data is fetched once per window: aborted and failed requests are not kept, cached CSS is identical, a second open requests no fonts");
 
   // Repaint economy: full display repaints are counted through clearRect, which
   // only a full repaint calls. A fresh page keeps the theme step to one sheet.
@@ -774,6 +885,7 @@ try {
   const canvasData = () => run(() => document.querySelector(".drawing-pad-ink").toDataURL());
   const economyBox = await (await page.$(".drawing-pad-ink")).boundingBox();
   const at = (fx, fy) => [economyBox.x + economyBox.width * fx, economyBox.y + economyBox.height * fy];
+  // Hand +40 and release, then -40 and release: two full repaints, same camera.
   const forcedRepaint = async () => {
     const tool = await selectedTool(), before = (await counts()).clears;
     await button("Hand"); await panBy(40, 0); await panBy(-40, 0); await button(tool);
@@ -940,6 +1052,12 @@ try {
   await open(); assert.ok(await ink() > 0); await matchesFullRepaint("remount after context loss reconstructs retained ink");
   group("context recovery: teardown retires restore handlers and remount retains work");
   await run(() => { CanvasRenderingContext2D.prototype.clearRect = window.fixture.nativeClearRect; window.fixture.frames = undefined; });
+
+  await stroke();
+  assert.equal(await run(() => document.querySelector(".drawing-pad-ink").getContext("2d").getContextAttributes().willReadFrequently), true,
+    "the display canvas retains the CPU-backed setting selected by device measurements");
+  assert.equal(images(await call("submit", { accept: false })).length, 1, "export still reads back and reports its visible ink");
+  group("display canvas retains willReadFrequently; export still detects visible ink");
 
   // Keep the theme checks scoped to one saved reference rather than re-capturing
   // every retained sheet from the independent lifecycle groups above.

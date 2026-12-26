@@ -58,7 +58,7 @@ it("does not mutate stroke arrays while resolving erasers", () => {
   assert.equal(JSON.stringify(history), before);
 });
 
-// Oracle: the uncached resolver from before this change.
+// Oracle: the pre-cache implementation, copied verbatim (origin/main cb25c8e4).
 function pointSegmentDistanceSquared(point: Point, a: Point, b: Point): number {
   const dx = b.x - a.x, dy = b.y - a.y;
   const lengthSquared = dx * dx + dy * dy;
@@ -106,6 +106,7 @@ function prng(seed: number): () => number {
 }
 function randomStroke(random: () => number, tool?: Stroke["tool"]): Stroke {
   const kind = tool ?? (random() < .7 ? "pen" : "eraser"), roll = random();
+  // Some empty pen records, some single-point strokes, the rest short paths.
   const count = kind === "pen" && roll < .08 ? 0 : roll < .25 ? 1 : 2 + Math.floor(random() * 8);
   let x = random() * 300, y = random() * 300;
   const points: Point[] = [];
@@ -183,6 +184,7 @@ it("resolves a live eraser like committing it, without caching", () => {
     assertSameStrokes(live, naiveVisible([...history, eraser]), `live ${run}`);
     if (live.length === visible.length) assert.equal(live, visible);
   }
+  // A growing gesture: bounds are recomputed as points arrive.
   const a = pen([point(0), point(100)]), growing: Stroke = { tool: "eraser", points: [point(50, 200)] }, visible = visibleStrokes([a]);
   assert.equal(visibleUnderEraser(visible, growing), visible);
   growing.points.push(point(50, 0));

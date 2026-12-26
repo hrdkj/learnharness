@@ -8,6 +8,7 @@ import { Sheets, type SessionSheet } from "./state.ts";
 import { appendDrawing } from "./submission.ts";
 import { PEN } from "./icons.ts";
 import { appPalette, recolorReference } from "./theme.ts";
+import { count } from "./perf.ts";
 type SessionAction = Extract<PluginActionContext, { surface: "session" }>;
 interface OpenPad {
   session: SessionSheet;
@@ -41,7 +42,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
     if (disposed || ctx.signal.aborted || reason === "camera" || reason === "tool") return;
     const key = [...sheets.sessions.values()].map(state => `${state.id}:${sheets.pending(state) ? 1 : 0}:${state.draft ? 1 : 0}:` +
       `${state.draft?.strokes.length ? 1 : 0}:${state.seenPoses.size}`).join("|");
-    if (key !== hostKey) { hostKey = key; ctx.refreshActions(); ctx.refreshSubmissions(); }
+    if (key !== hostKey) { hostKey = key; ctx.refreshActions(); ctx.refreshSubmissions(); count("hostPublish", 2); }
     if (reason === "sheet" && current && [...sheets.sessions.values()].some(state => state.draft && state.draft.palette !== appPalette().key))
       void refreshPalette().catch(report);
   }, state => {
@@ -211,7 +212,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         for (const state of sheets.sessions.values()) {
           const draft = state.draft;
           if (draft && draft.palette !== palette.key) backgrounds.set(state,
-            { id: draft.id, ...await recolorReference(draft, ctx, paletteController.signal) });
+            { id: draft.id, ...await recolorReference(draft, ctx, paletteController.signal, state.id) });
         }
         if (disposed || ctx.signal.aborted) return;
         if (palette.key !== appPalette().key) continue;

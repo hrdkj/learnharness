@@ -1,5 +1,6 @@
 /** Adapted from hrdkj/learnharness, codex/handwriting-contribution (48dd022).
  * See THIRD-PARTY.md. Coordinates and pressure remain in unrestricted world space. */
+import { count, timed } from "./perf.ts";
 export interface Point { x: number; y: number; pressure: number }
 /** A "clear" entry has no points: it hides everything before it, and Undo removes it. */
 export interface Stroke { tool: "pen" | "eraser" | "clear"; points: Point[] }
@@ -50,6 +51,7 @@ export function strokeBounds(stroke: Stroke): StrokeBounds {
 }
 /** Same as strokeBounds, never cached: for a still-growing (active) stroke. */
 export function liveBounds(stroke: Stroke): StrokeBounds { return measure(stroke); }
+/** Raw point bounds of an eraser gesture (no width). Never cached. */
 function eraserBounds(eraser: Stroke): StrokeBounds {
   let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
   for (const point of eraser.points) {
@@ -94,25 +96,27 @@ function extendsLast(history: readonly Stroke[]): boolean {
  * Memoised per history array; one appended stroke is resolved incrementally.
  * The result is shared: never mutate it. */
 export function visibleStrokes(history: readonly Stroke[]): readonly Stroke[] {
-  let visible = resolved.get(history);
-  if (!visible) {
-    if (extendsLast(history)) {
-      const stroke = history.at(-1)!;
-      visible = stroke.tool === "clear" ? [] : stroke.tool === "pen" ? stroke.points.length ? [...last!.visible, stroke] : last!.visible : erase(last!.visible, stroke);
-    } else {
-      // Both arrays `erase` can return here are owned by this loop.
-      let replay: Stroke[] = [];
-      for (const stroke of history) {
-        if (stroke.tool === "clear") replay = [];
-        else if (stroke.tool === "pen" && stroke.points.length) replay.push(stroke);
-        else if (stroke.tool === "eraser") replay = erase(replay, stroke) as Stroke[];
+  return timed("visible", () => {
+    let visible = resolved.get(history);
+    if (!visible) {
+      if (extendsLast(history)) {
+        const stroke = history.at(-1)!;
+        visible = stroke.tool === "clear" ? [] : stroke.tool === "pen" ? stroke.points.length ? [...last!.visible, stroke] : last!.visible : erase(last!.visible, stroke);
+      } else {
+        // Both arrays `erase` can return here are owned by this loop.
+        let replay: Stroke[] = [];
+        for (const stroke of history) {
+          if (stroke.tool === "clear") replay = [];
+          else if (stroke.tool === "pen" && stroke.points.length) replay.push(stroke);
+          else if (stroke.tool === "eraser") replay = erase(replay, stroke) as Stroke[];
+        }
+        visible = replay;
       }
-      visible = replay;
+      resolved.set(history, visible);
     }
-    resolved.set(history, visible);
-  }
-  last = { history, visible };
-  return visible;
+    last = { history, visible };
+    return visible;
+  });
 }
 /** Visible committed strokes minus those touched by a still-growing eraser stroke. Never cached. */
 export function visibleUnderEraser(visible: readonly Stroke[], eraser: Stroke): readonly Stroke[] {
@@ -130,8 +134,10 @@ function strokeId(stroke: Stroke): number {
  * Visible strokes are identified by object identity, not by their points: an
  * erased stroke redrawn with identical coordinates counts as changed. */
 export function inkSignature(history: readonly Stroke[], color: string): string {
-  const visible = visibleStrokes(history);
-  return visible.length ? `${color}|${visible.map(strokeId).join(",")}` : "";
+  return timed("signature", () => {
+    const visible = visibleStrokes(history);
+    return visible.length ? `${color}|${visible.map(strokeId).join(",")}` : "";
+  });
 }
 export function paintSegment(context: CanvasRenderingContext2D, a: Point, b: Point, color: string): void {
   context.globalCompositeOperation = "source-over";
@@ -154,16 +160,20 @@ export function paintStroke(context: CanvasRenderingContext2D, stroke: Stroke, c
 /** Full repaint of already-resolved visible strokes. Leaves the world
  * transform set, so later segments can be painted on top incrementally. */
 export function paintStrokes(context: CanvasRenderingContext2D, width: number, height: number, visible: readonly Stroke[], color: string,
-  origin: { x: number; y: number } = { x: 0, y: 0 }): void {
+  origin: { x: number; y: number } = { x: 0, y: 0 }, zoom = 1): void {
   const canvas = context.canvas;
   context.resetTransform();
   context.clearRect(0, 0, canvas.width, canvas.height);
-  context.setTransform(canvas.width / width, 0, 0, canvas.height / height, origin.x * canvas.width / width, origin.y * canvas.height / height);
+  context.setTransform(zoom * canvas.width / width, 0, 0, zoom * canvas.height / height, origin.x * canvas.width / width, origin.y * canvas.height / height);
+  count("fullRepaint");
+  count("points", visible.reduce((sum, stroke) => sum + stroke.points.length, 0));
   for (const stroke of visible) paintStroke(context, stroke, color);
 }
+/** `readback` only for canvases whose pixels are read back (export); the
+ * first getContext call fixes a canvas's attributes. */
 export function paintInk(canvas: HTMLCanvasElement, width: number, height: number, strokes: readonly Stroke[], color: string,
-  origin: { x: number; y: number } = { x: 0, y: 0 }): void {
-  const context = canvas.getContext("2d", { willReadFrequently: true });
+  origin: { x: number; y: number } = { x: 0, y: 0 }, options: { readback?: boolean } = {}): void {
+  const context = canvas.getContext("2d", options.readback ? { willReadFrequently: true } : undefined);
   if (!context) throw new Error("Could not create the drawing canvas.");
-  paintStrokes(context, width, height, visibleStrokes(strokes), color, origin);
+  paintStrokes(context, width, height, timed("paintInk.visible", () => visibleStrokes(strokes)), color, origin);
 }

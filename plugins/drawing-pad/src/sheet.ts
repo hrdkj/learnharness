@@ -1,12 +1,14 @@
 import type { PluginButtonProps, PluginFrontendContext, PluginSessionViewInput, PluginWidgetHandle } from "learnharness-plugin-api";
 import { captureBackground } from "./capture.ts";
+import { captureKey, recallCapture, rememberCapture, type Captured } from "./recent.ts";
 import { frame } from "./abort.ts";
 import { PEN, ERASER, HAND, UNDO } from "./icons.ts";
 import { referenceFor, mountReference } from "./reference.ts";
-import { referenceBounds, viewOrigin } from "./geometry.ts";
-import { paintSegment, paintStroke, paintStrokes, strokeBounds, visibleStrokes, visibleUnderEraser, type Point, type Stroke } from "./strokes.ts";
+import { referenceBounds, snapZoom, viewOrigin, zoomAt, zoomStep, type Offset } from "./geometry.ts";
+import { paintSegment, paintStroke, paintStrokes, strokeBounds, visibleStrokes, visibleUnderEraser, type Point, type Stroke, type Tool } from "./strokes.ts";
 import type { PublishReason, SessionSheet, Sheets } from "./state.ts";
 import { appPalette } from "./theme.ts";
+import { count, timed, timedAsync } from "./perf.ts";
 
 export interface MountedSheet {
   flush(): void;
@@ -17,6 +19,8 @@ export interface MountedSheet {
   togglePenEraser(): void;
   selectHand(): void;
 }
+/** Longest zero-pressure run, with the tip still down, that continues a pen stroke. */
+const PEN_DROPOUT_MS = 200;
 export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, sheets: Sheets, state: SessionSheet,
   input: PluginSessionViewInput, signal: AbortSignal): MountedSheet {
   const root = document.createElement("div"); root.className = "drawing-pad-root";
@@ -31,10 +35,13 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
   const canvas = document.createElement("canvas"); canvas.className = "drawing-pad-ink";
   canvas.setAttribute("aria-label", "Draw with a mouse or pen; pan with Hand or a right mouse drag");
   const status = document.createElement("div"); status.className = "drawing-pad-status"; status.setAttribute("role", "status");
-  paper.append(background, canvas); viewport.append(paper, status); root.append(toolbar, viewport); container.append(root);
+  const zoomLabel = document.createElement("div"); zoomLabel.className = "drawing-pad-zoom"; zoomLabel.hidden = true;
+  paper.append(background, canvas); viewport.append(paper, status, zoomLabel); root.append(toolbar, viewport); container.append(root);
   const buttons: PluginWidgetHandle<PluginButtonProps>[] = [];
   let disposed = false, preparing = !state.draft, active: Stroke | undefined, activeDraftId: number | undefined;
   let pointerId: number | undefined;
+  // Start time of a run of zero-pressure samples while the pen tip is still down.
+  let dropoutSince: number | undefined;
   let panDrag: { x: number; y: number; pan: SessionSheet["pan"]; rightButton: boolean } | undefined;
   let preparation: AbortController | undefined, failure: string | undefined;
   // The first call fixes the context attributes. Keep this canvas CPU-backed:
@@ -45,12 +52,15 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
     if (!ink) throw new Error("Could not create the drawing canvas.");
     return ink;
   };
-  let view: { width: number; height: number; pixelRatio: number; origin: { x: number; y: number } } | undefined;
-  let geometry: { left: number; top: number; originX: number; originY: number } | undefined;
+  // Viewport size and world origin from the last layout(); undefined while hidden or zero-sized.
+  let view: { width: number; height: number; pixelRatio: number; origin: { x: number; y: number }; zoom: number } | undefined;
+  // Canvas position for pointer samples: measured once per gesture, and again
+  // after a layout change or pan.
+  let geometry: { left: number; top: number; originX: number; originY: number; zoom: number } | undefined;
   // What the canvas shows: `visible` (committed strokes, minus any under a live
-  // eraser) painted for this draft, color, origin and bitmap size, plus the
+  // eraser) painted for this draft, color, origin, zoom and bitmap size, plus the
   // live pen stroke `livePainted`, whose segments are drawn as they arrive.
-  let painted: { draftId: number; color: string; originX: number; originY: number;
+  let painted: { draftId: number; color: string; originX: number; originY: number; zoom: number;
     pixelsWide: number; pixelsHigh: number; visible: readonly Stroke[] } | undefined;
   let livePainted: Stroke | undefined;
   let inkFrame: number | undefined;
@@ -76,6 +86,11 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
   const undoHistory = () => { if (canUndo()) commitHistory(state.draft!.strokes.slice(0, -1)); };
   const togglePenEraser = () => { if (editable()) sheets.setTool(state, state.tool === "pen" ? "eraser" : "pen"); };
   const selectHand = () => { if (editable()) sheets.setTool(state, "hand"); };
+  let zoomTimer: ReturnType<typeof setTimeout> | undefined;
+  const showZoom = () => {
+    zoomLabel.textContent = `${Math.round(state.zoom * 100)}%`; zoomLabel.hidden = false;
+    clearTimeout(zoomTimer); zoomTimer = setTimeout(() => { zoomLabel.hidden = true; }, 1000);
+  };
   // Undo disables itself once the history is empty and Clear right after a
   // Clear, which drops their focus; move it to the sheet then so its shortcuts still work.
   const refocus = (action: () => void, disabled: () => boolean) => () => { action(); if (disabled()) viewport.focus({ preventScroll: true }); };
@@ -87,6 +102,7 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
     if (last && last.variant === props.variant && last.disabled === props.disabled) return;
     sent.set(handle, { ...last, ...props }); handle.update(props);
   };
+  /** Toolbar, buttons, cursor and status. Never touches the ink. */
   const renderChrome = () => {
     if (disposed) return;
     const draft = state.draft;
@@ -102,6 +118,8 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
     status.textContent = failure ?? (preparing ? "Preparing drawing sheet…" : "");
     paper.hidden = !draft || preparing || !!failure;
   };
+  /** Reference image placement and canvas bitmap size. Returns whether the
+   * canvas size or world origin changed. */
   const layout = (): boolean => {
     const draft = state.draft;
     if (disposed || !draft) return false;
@@ -110,23 +128,23 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
     paper.style.backgroundColor = draft.backgroundColor;
     const width = viewport.clientWidth, height = viewport.clientHeight;
     if (!width || !height) { view = undefined; return false; }
-    const origin = viewOrigin(width, height, state.pan, draft.height), bounds = referenceBounds(draft.width, draft.height);
+    const origin = viewOrigin(width, height, state.pan, draft.height), bounds = referenceBounds(draft.width, draft.height), zoom = state.zoom;
     background.hidden = !draft.background;
     if (draft.background && background.getAttribute("src") !== draft.background) background.src = draft.background;
-    background.style.width = `${draft.width}px`; background.style.height = `${draft.height}px`;
-    background.style.left = `${origin.x + bounds.x}px`; background.style.top = `${origin.y + bounds.y}px`;
+    background.style.width = `${draft.width * zoom}px`; background.style.height = `${draft.height * zoom}px`;
+    background.style.left = `${origin.x + bounds.x * zoom}px`; background.style.top = `${origin.y + bounds.y * zoom}px`;
     const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
     const pixelsWide = Math.max(1, Math.round(width * pixelRatio)), pixelsHigh = Math.max(1, Math.round(height * pixelRatio));
-    let changed = !view || view.width !== width || view.height !== height || view.origin.x !== origin.x || view.origin.y !== origin.y;
+    let changed = !view || view.width !== width || view.height !== height || view.origin.x !== origin.x || view.origin.y !== origin.y || view.zoom !== zoom;
     if (canvas.width !== pixelsWide) { canvas.width = pixelsWide; changed = true; }
     if (canvas.height !== pixelsHigh) { canvas.height = pixelsHigh; changed = true; }
-    view = { width, height, pixelRatio, origin };
+    view = { width, height, pixelRatio, origin, zoom };
     if (changed) geometry = undefined;
     return changed;
   };
   const inView = (stroke: Stroke) => {
-    const box = strokeBounds(stroke), left = -view!.origin.x, top = -view!.origin.y;
-    return box.right >= left && box.left <= left + view!.width && box.bottom >= top && box.top <= top + view!.height;
+    const { origin, zoom, width, height } = view!, box = strokeBounds(stroke), left = -origin.x / zoom, top = -origin.y / zoom;
+    return box.right >= left && box.left <= left + width / zoom && box.bottom >= top && box.top <= top + height / zoom;
   };
   /** Bring the canvas to the current draft with the least painting: nothing
    * when it already shows the target, just the appended strokes when the
@@ -145,7 +163,7 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
     // input, but never remember failed paint commands as a current display.
     if (context.isContextLost()) { painted = undefined; livePainted = undefined; return; }
     if (painted && painted.draftId === draft.id && painted.color === draft.color && painted.originX === view.origin.x &&
-      painted.originY === view.origin.y && painted.pixelsWide === canvas.width && painted.pixelsHigh === canvas.height) {
+      painted.originY === view.origin.y && painted.zoom === view.zoom && painted.pixelsWide === canvas.width && painted.pixelsHigh === canvas.height) {
       if (target === painted.visible) return;
       const shown = painted.visible;
       let prefix = shown.length <= target.length;
@@ -162,35 +180,40 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
     }
     // paintStrokes leaves this transform set for incremental painting; a canvas
     // resize resets it, and always lands here through the size check above.
-    paintStrokes(context, view!.width, view!.height, target.filter(inView), draft.color, view!.origin);
-    painted = { draftId: draft.id, color: draft.color, originX: view.origin.x, originY: view.origin.y,
+    timed("paintInk", () => paintStrokes(context, view!.width, view!.height, target.filter(inView), draft.color, view!.origin, view!.zoom));
+    painted = { draftId: draft.id, color: draft.color, originX: view.origin.x, originY: view.origin.y, zoom: view.zoom,
       pixelsWide: canvas.width, pixelsHigh: canvas.height, visible: target };
     if (live?.tool === "pen") { paintStroke(context, live, draft.color); livePainted = live; }
     else livePainted = undefined;
   };
   const cancelInk = () => { if (inkFrame !== undefined) { cancelAnimationFrame(inkFrame); inkFrame = undefined; } };
+  /** Continuous input (pan and eraser moves): at most one layout + ink sync per frame. */
   const scheduleInk = () => {
     if (disposed || inkFrame !== undefined) return;
     inkFrame = requestAnimationFrame(() => { inkFrame = undefined; layout(); syncInk(); });
   };
   /** Discrete events apply a pending frame now, so state read right after them is current. */
   const applyScheduledInk = () => { if (inkFrame !== undefined) { cancelInk(); layout(); syncInk(); } };
-  const render = () => {
+  const render = () => timed("render", () => {
     if (disposed) return;
     cancelInk(); renderChrome(); layout(); syncInk();
-  };
+  });
   const measure = () => {
     const rect = canvas.getBoundingClientRect(), origin = viewOrigin(rect.width, rect.height, state.pan, state.draft!.height);
-    return geometry = { left: rect.left, top: rect.top, originX: origin.x, originY: origin.y };
+    return geometry = { left: rect.left, top: rect.top, originX: origin.x, originY: origin.y, zoom: state.zoom };
   };
+  // A held eraser end (32) or a held pen barrel button (2) erases. Mouse
+  // right button stays a pan gesture and is handled before this is consulted.
+  const toolFor = (event: PointerEvent): Exclude<Tool, "hand"> =>
+    (event.buttons & 32) !== 0 || (event.pointerType === "pen" && (event.buttons & 2) !== 0) ? "eraser" : state.tool === "eraser" ? "eraser" : "pen";
   const point = (event: PointerEvent): Point => {
     const at = geometry ?? measure();
-    return { x: event.clientX - at.left - at.originX, y: event.clientY - at.top - at.originY,
+    return { x: (event.clientX - at.left - at.originX) / at.zoom, y: (event.clientY - at.top - at.originY) / at.zoom,
       pressure: event.pointerType === "pen" && event.pressure > 0 ? event.pressure : 0.5 };
   };
   const flush = () => {
     const stroke = active, id = activeDraftId;
-    active = undefined; activeDraftId = undefined; panDrag = undefined;
+    active = undefined; activeDraftId = undefined; panDrag = undefined; dropoutSince = undefined;
     const draft = state.draft;
     if (stroke && draft && draft.id === id) commitHistory([...draft.strokes, stroke]);
     // A discarded live stroke is still on the canvas: the next sync repaints.
@@ -201,7 +224,7 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
     if (!state.draft || state.tool === "hand") return;
     applyScheduledInk(); syncInk();
     activeDraftId = state.draft.id;
-    active = { tool: (event.buttons & 32) !== 0 ? "eraser" : state.tool, points: [point(event)] };
+    active = { tool: toolFor(event), points: [point(event)] };
     if (active.tool === "pen" && painted && view) {
       // The dot a full repaint would draw for point 0.
       paintSegment(inkContext(), active.points[0]!, active.points[0]!, state.draft.color); livePainted = active;
@@ -209,7 +232,7 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
     else if (active.tool === "eraser") syncInk();
     renderChrome();
   };
-  const down = (event: PointerEvent) => {
+  const down = (event: PointerEvent) => timed("down", () => {
     const rightButton = event.pointerType === "mouse" && event.button === 2;
     if (preparing || failure || !state.draft || pointerId !== undefined || event.pointerType === "touch" ||
       (event.pointerType !== "pen" && event.button !== 0 && !rightButton)) return;
@@ -224,22 +247,33 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
     }
     else if (event.pointerType !== "pen" || event.pressure > 0) { measure(); start(event); }
     else renderChrome();
-  };
-  const move = (event: PointerEvent) => {
+  });
+  const move = (event: PointerEvent) => timed("move", () => {
     if (preparing || failure || !state.draft || pointerId !== event.pointerId) return;
     if (panDrag) {
       // Releasing Right while another mouse button is held emits pointermove,
       // not pointerup. End this gesture before any unheld movement can pan.
       if (panDrag.rightButton && (event.buttons & 2) === 0) { finish(event); return; }
-      if (event.pointerType !== "pen" || event.pressure > 0) sheets.setPan(state,
+      if (event.pointerType !== "pen" || event.pressure > 0) sheets.setCamera(state,
         { x: panDrag.pan.x + event.clientX - panDrag.x, y: panDrag.pan.y + event.clientY - panDrag.y });
       return;
     }
     if (state.tool === "hand") return;
     const coalesced = event.getCoalescedEvents?.() ?? [];
     for (const sample of coalesced.length ? coalesced : [event]) {
-      if (sample.pointerType === "pen" && sample.pressure <= 0) { flush(); continue; }
-      const nextTool = (sample.buttons & 32) !== 0 ? "eraser" : state.tool;
+      if (sample.pointerType === "pen" && sample.pressure <= 0) {
+        // Some pen stacks (seen with Electron on Wayland) report pressure 0 for a
+        // few samples mid-stroke while the tip is still down (buttons bit 1).
+        // Skip a short run of those instead of ending the stroke; a longer run
+        // is still a lift or hover, so distant points are never joined.
+        if (active && (sample.buttons & 1) !== 0) {
+          dropoutSince ??= sample.timeStamp;
+          if (sample.timeStamp - dropoutSince <= PEN_DROPOUT_MS) continue;
+        }
+        flush(); continue;
+      }
+      dropoutSince = undefined;
+      const nextTool = toolFor(sample);
       if (active && active.tool !== nextTool) flush();
       if (!active) { start(sample); continue; }
       const next = point(sample);
@@ -248,10 +282,12 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
     }
     const draft = state.draft;
     if (draft && active?.tool === "eraser") scheduleInk();
-  };
-  const finish = (event: PointerEvent) => {
+  });
+  // "up" is pointerup; cancel/lost-capture calls are kept apart so the
+  // trailing no-op lostpointercapture does not dilute pen-lift timings.
+  const finish = (event: PointerEvent) => timed(event.type === "pointerup" ? "up" : event.type, () => {
     if (pointerId !== event.pointerId) return;
-    if (panDrag && event.type === "pointerup" && event.pointerType !== "pen") sheets.setPan(state,
+    if (panDrag && event.type === "pointerup" && event.pointerType !== "pen") sheets.setCamera(state,
       { x: panDrag.pan.x + event.clientX - panDrag.x, y: panDrag.pan.y + event.clientY - panDrag.y });
     if (active && event.type === "pointerup" && event.pointerType !== "pen") {
       const next = point(event);
@@ -264,7 +300,7 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
     toolbar.removeAttribute("data-clear-gesture-lock");
     if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
     applyScheduledInk(); renderChrome(); syncInk();
-  };
+  });
   // Context restoration resets both pixels and drawing state without changing
   // our draft/viewport keys. Reconstruct committed ink and any active gesture.
   // Do not preventDefault on loss: the browser owns automatic restoration.
@@ -274,7 +310,24 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
   canvas.addEventListener("pointermove", move, { signal });
   for (const name of ["pointerup", "pointercancel", "lostpointercapture"] as const) canvas.addEventListener(name, finish, { signal });
   canvas.addEventListener("contextmenu", event => event.preventDefault(), { signal });
-  viewport.addEventListener("wheel", event => event.preventDefault(), { signal, passive: false });
+  const zoomTo = (target: number, cursor: Offset) => {
+    const next = zoomAt(state.pan, state.zoom, target, cursor);
+    if (next.zoom !== state.zoom) { sheets.setCamera(state, next.pan, next.zoom); showZoom(); }
+  };
+  let snapTimer: ReturnType<typeof setTimeout> | undefined;
+  viewport.addEventListener("wheel", event => {
+    event.preventDefault();
+    // Ctrl+wheel, which is also how a trackpad pinch arrives, zooms around the cursor.
+    if (!event.ctrlKey || pointerId !== undefined || preparing || failure || !state.draft) return;
+    const rect = canvas.getBoundingClientRect(), base = viewOrigin(rect.width, rect.height, { x: 0, y: 0 }, state.draft.height);
+    const cursor = { x: event.clientX - rect.left - base.x, y: event.clientY - rect.top - base.y };
+    clearTimeout(snapTimer);
+    // A mouse notch (|deltaY| >= 50) moves one step.
+    if (Math.abs(event.deltaY) >= 50) { zoomTo(zoomStep(state.zoom, event.deltaY), cursor); return; }
+    // A pinch's small deltas zoom smoothly; when it pauses, a zoom just off a step lands on it.
+    zoomTo(state.zoom * Math.exp(-event.deltaY / 100), cursor);
+    snapTimer = setTimeout(() => { if (editable()) zoomTo(snapZoom(state.zoom), cursor); }, 150);
+  }, { signal, passive: false });
   const changed = (reason: PublishReason) => {
     if (disposed) return;
     if (reason === "tool") { applyScheduledInk(); renderChrome(); syncInk(); }
@@ -298,27 +351,41 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
     const captureSignal = AbortSignal.any([signal, attempt.signal]);
     void (async () => {
       let reference: HTMLElement | undefined, referenceMount: ReturnType<typeof mountReference> | undefined;
+      const prepareStart = performance.now();
       try {
-        await frame(captureSignal);
+        if (!root.isConnected) await frame(captureSignal);
         captureSignal.throwIfAborted();
         if (!visible()) return;
-        const width = viewport.clientWidth, height = viewport.clientHeight;
         const content = referenceFor(input);
         let slots: HTMLElement[] = [];
-        if (content) {
+        const mount = () => {
+          if (!content || reference) return;
           reference = document.createElement("div"); reference.className = "drawing-pad-reference";
           // Match the native question-content width independently of the viewport.
           reference.setAttribute("aria-hidden", "true");
           root.append(reference);
           referenceMount = mountReference(reference, ctx, content, captureSignal); slots = referenceMount.slots;
-        }
-        let palette: string, sheet: Awaited<ReturnType<typeof captureBackground>>;
-        do {
+        };
+        let palette: string, sheet: Captured, viewportSize: { width: number; height: number } | undefined;
+        for (;;) {
           palette = appPalette().key;
-          sheet = await captureBackground(reference, slots, width, height, getComputedStyle(root).backgroundColor, captureSignal);
-        } while (palette !== appPalette().key);
+          const backgroundColor = getComputedStyle(root).backgroundColor;
+          const key = content && captureKey(state.id, content, palette, backgroundColor);
+          const recalled = key ? recallCapture(key) : undefined;
+          if (recalled) sheet = recalled;
+          else {
+            // The reference has its own width, so it lays out while the sheet settles.
+            mount();
+            if (!viewportSize) { await frame(captureSignal); viewportSize = { width: viewport.clientWidth, height: viewport.clientHeight }; }
+            sheet = await timedAsync("capture.total", () => captureBackground(reference, slots, viewportSize!.width, viewportSize!.height, backgroundColor, captureSignal));
+          }
+          if (palette !== appPalette().key || backgroundColor !== getComputedStyle(root).backgroundColor) continue;
+          if (key && !recalled) rememberCapture(key, sheet);
+          break;
+        }
         if (!visible() || captureSignal.aborted) return;
         preparing = false; visibility.disconnect();
+        count("sheet.prepare", performance.now() - prepareStart);
         sheets.create(state, { ...sheet, reference: content, palette });
       } catch (error) {
         if (!captureSignal.aborted && visible()) {
@@ -336,7 +403,7 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
   const resize = new ResizeObserver(() => { render(); prepareVisibleSheet(); }); resize.observe(viewport);
   const dispose = () => {
     if (disposed) return;
-    disposed = true; preparation?.abort(); flush(); pointerId = undefined; cancelInk();
+    disposed = true; preparation?.abort(); flush(); pointerId = undefined; cancelInk(); clearTimeout(zoomTimer); clearTimeout(snapTimer);
     unsubscribe(); resize.disconnect(); visibility.disconnect();
     for (const button of buttons) button.dispose();
     signal.removeEventListener("abort", dispose); root.remove();
