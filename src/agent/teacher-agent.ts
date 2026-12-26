@@ -12,6 +12,7 @@ import {
 	type StreamFunction,
 	type Usage,
 } from "@earendil-works/pi-ai";
+import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
 import { CUSTOM_PROVIDER } from "../core/auth-keys.ts";
 import { PATHS } from "../../config.ts";
 import { APP_IDENTITY, piEngineFor, type PiEngine } from "./models.ts";
@@ -32,6 +33,7 @@ import { createQuerySessionsTool } from "./tools/query-sessions.ts";
 import { createGrepSessionsTool, GREP_SESSIONS_TOOL } from "./tools/grep-sessions.ts";
 import type { SessionMemory } from "../core/session-evidence.ts";
 import { makeNarrationGuard, narrationGuardApplies, SEND_TO_USER_DELIVERY_RULE } from "./narration-guard.ts";
+import { normalizeTextToolCallResponse } from "./text-tool-call-guard.ts";
 import { createReadTool, readTool } from "./tools/read.ts";
 import { quizInputObject, quizInputProblems } from "../core/question-core.ts";
 import { QUERY_SESSIONS_TOOL, QUESTION_TOOLS, TOGGLEABLE_TOOLS, type EnabledTools } from "../core/pending.ts";
@@ -243,6 +245,12 @@ function normalizeEmptyLengthResponse(message: AssistantMessage, model: Model<Ap
 	};
 }
 
+/** Both final-response guards: empty length-truncated responses, and tool
+ * calls written as text (text-tool-call-guard.ts). */
+function normalizeFinalResponse(message: AssistantMessage, model: Model<Api>, toolNames: ReadonlySet<string>): AssistantMessage {
+	return normalizeTextToolCallResponse(normalizeEmptyLengthResponse(message, model), toolNames);
+}
+
 /**
  * Guard foreground turns against silent empty length-truncated responses
  * (issue #642): when a model spends its entire output budget on thinking
@@ -250,10 +258,13 @@ function normalizeEmptyLengthResponse(message: AssistantMessage, model: Model<Ap
  * surface it as a retryable provider error instead of ending the turn
  * silently. Partial visible text and truncated tool calls pass through
  * untouched (pi-agent-core handles truncated tool calls via error results).
+ * The same final check strips tool calls written as reply text and, when no
+ * real tool call was made, turns the response into a retryable error.
  */
 function guardEmptyLengthStream(streamFn: StreamFunction): StreamFunction {
 	return (model, context, options) => {
 		const source = streamFn(model, context, options);
+		const toolNames = new Set(getCurrentTools(context.messages).map((tool) => tool.name));
 		const output = createAssistantMessageEventStream();
 		void (async () => {
 			let terminal = false;
@@ -261,11 +272,13 @@ function guardEmptyLengthStream(streamFn: StreamFunction): StreamFunction {
 				for await (const event of source) {
 					if (event.type === "done") {
 						terminal = true;
-						const normalized = normalizeEmptyLengthResponse(event.message, model);
+						const normalized = normalizeFinalResponse(event.message, model, toolNames);
 						output.push(
 							normalized === event.message
 								? event
-								: { type: "error", reason: "error", error: normalized },
+								: normalized.stopReason === "error"
+									? { type: "error", reason: "error", error: normalized }
+									: { ...event, reason: normalized.stopReason === "toolUse" ? "toolUse" : event.reason, message: normalized },
 						);
 					} else {
 						if (event.type === "error") terminal = true;
@@ -274,7 +287,7 @@ function guardEmptyLengthStream(streamFn: StreamFunction): StreamFunction {
 				}
 				if (!terminal) {
 					const final = await source.result();
-					output.end(normalizeEmptyLengthResponse(final, model));
+					output.end(normalizeFinalResponse(final, model, toolNames));
 					return;
 				}
 			} catch (err) {
